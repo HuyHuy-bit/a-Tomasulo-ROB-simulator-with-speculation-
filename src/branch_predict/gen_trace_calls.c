@@ -5,7 +5,7 @@
  * for testing RAS (return address stack) prediction quality. See
  * shared/TRACE_FORMAT.md for CALL/RETURN semantics.
  *
-  * Model: "main" is laid out first (pc 0), so any consumer that starts
+ * Model: "main" is laid out first (pc 0), so any consumer that starts
  * fetching at pc 0 begins in the right place. It contains a sequence of
  * CALL instructions into a set of "functions", laid out after main.
  * Each function body may itself CALL an earlier-indexed function (never

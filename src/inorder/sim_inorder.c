@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "latencies.h"
+#include "branch_resolve.h"
 
 #define MAX_INSTR 200000
 #define NUM_REGS 32
@@ -86,12 +87,6 @@ static int load_trace(const char *path) {
     }
     fclose(f);
     return prog_len;
-}
-
-/* Deterministic branch outcome, derived from src1 register number so
- * results are reproducible across runs. Roughly 50/50 taken/not-taken. */
-static int resolve_branch(instr_t *ins) {
-    return (ins->src1 * 2654435761u) % 100 < 50;
 }
 
 int main(int argc, char **argv) {
@@ -161,7 +156,7 @@ int main(int argc, char **argv) {
 
             /* Branch resolution happens here, end of EX */
             if (ins->cls == OP_BRANCH) {
-                int taken = resolve_branch(ins);
+                int taken = resolve_branch_taken(ins->src1);
                 if (taken) {
                     /* Misprediction (we predicted not-taken at fetch):
                      * flush IF/ID and ID/EX-bound fetch, redirect PC. */
