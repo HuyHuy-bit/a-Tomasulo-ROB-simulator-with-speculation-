@@ -10,7 +10,12 @@ SIM = $(INORDER)/sim_inorder
 NUM_INSTR ?= 5000
 SEED ?= 42
 
-.PHONY: all build gen run clean
+BP = src/branch_predict
+GEN_CALLS = $(BP)/gen_trace_calls
+GEN_LOOPS = $(BP)/gen_trace_loops
+SIM_BP = $(BP)/sim_branch_predict
+
+.PHONY: all build gen run clean build-bp run-bp
 
 all: build
 
@@ -42,6 +47,29 @@ run: gen
 	@echo "--- dep_percent=90 ---"
 	$(SIM) $(TRACES)/trace_dep90.txt
 
+build-bp: $(GEN_CALLS) $(GEN_LOOPS) $(SIM_BP)
+
+$(GEN_CALLS): $(BP)/gen_trace_calls.c $(SHARED)/latencies.h
+	$(CC) $(CFLAGS) -I$(SHARED) -o $(GEN_CALLS) $(BP)/gen_trace_calls.c
+
+$(GEN_LOOPS): $(BP)/gen_trace_loops.c $(SHARED)/latencies.h
+	$(CC) $(CFLAGS) -I$(SHARED) -o $(GEN_LOOPS) $(BP)/gen_trace_loops.c
+
+$(SIM_BP): $(BP)/sim_branch_predict.c $(BP)/predictors.h $(SHARED)/latencies.h $(SHARED)/branch_resolve.h
+	$(CC) $(CFLAGS) -I$(SHARED) -o $(SIM_BP) $(BP)/sim_branch_predict.c
+
+run-bp: build-bp gen
+	mkdir -p $(TRACES)
+	$(GEN_LOOPS) 200 20 $(TRACES)/trace_loops.txt $(SEED)
+	$(GEN_CALLS) 10 10 30 $(TRACES)/trace_calls.txt $(SEED)
+	@echo "--- loop-periodic (primary direction-predictor benchmark) ---"
+	$(SIM_BP) $(TRACES)/trace_loops.txt
+	@echo "--- call/return (RAS benchmark) ---"
+	$(SIM_BP) $(TRACES)/trace_calls.txt
+	@echo "--- plain dependency-density traces (for reference; branches unaffected by dep_percent) ---"
+	$(SIM_BP) $(TRACES)/trace_dep10.txt
+	$(SIM_BP) $(TRACES)/trace_dep90.txt
+
 clean:
-	rm -f $(GEN) $(SIM)
+	rm -f $(GEN) $(SIM) $(GEN_CALLS) $(GEN_LOOPS) $(SIM_BP)
 	rm -rf $(TRACES)

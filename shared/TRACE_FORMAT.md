@@ -16,7 +16,7 @@ Plain text, one instruction per line, space-separated fields:
 | Field              | Type   | Description                                                   |
 |--------------------|--------|-----------------------------------------------------------------|
 | `pc`               | int    | Program counter (instruction index, starts at 0, increments 1) |
-| `op_class`         | string | One of: `ALU`, `LOAD`, `STORE`, `MUL`, `DIV`, `BRANCH`, `NOP`   |
+| `op_class`         | string | One of: `ALU`, `LOAD`, `STORE`, `MUL`, `DIV`, `BRANCH`, `CALL`, `RETURN`, `NOP` |
 | `dst`               | int    | Destination register number (0-31), or `-1` if none            |
 | `src1`             | int    | Source register 1 (0-31), or `-1` if none                      |
 | `src2`             | int    | Source register 2 (0-31), or `-1` if none                      |
@@ -45,8 +45,30 @@ Plain text, one instruction per line, space-separated fields:
   always `-1`. `branch_target` gives the taken-path PC; fall-through is
   `pc + 1`. Outcome (taken/not-taken) is resolved by the simulator's branch
   resolution logic, not encoded in the trace itself.
+- **CALL**: unconditional jump-and-link, used for RAS (return address
+  stack) testing. `branch_target` gives the callee's entry PC (always
+  taken -- there is no "not taken" case, unlike `BRANCH`). The consuming
+  simulator pushes `pc + 1` onto its RAS when it executes a `CALL`.
+  `dst`, `src1`, `src2` are all `-1`.
+- **RETURN**: unconditional jump back to the caller, used for RAS
+  testing. `branch_target` is always `-1` in the trace -- the actual
+  target is *not* known statically; it's whatever the consuming
+  simulator's RAS has on top when the `RETURN` executes (pushed there by
+  the matching `CALL`). This is intentional: RAS prediction quality is
+  judged by how often a predictor's *guess* at the return address
+  matches what the RAS (ground truth) actually pops. `dst`, `src1`,
+  `src2` are all `-1`.
 - **NOP**: no operands, no effect. Used for padding/alignment in generated
   traces if needed.
+
+Traces containing `CALL`/`RETURN` are produced by a separate generator
+(`gen_trace_calls.c` in `src/branch_predict/`) built specifically to
+emit properly nested call/return sequences, since a valid `RETURN`
+requires a real call stack discipline (each function body executes
+exactly one `RETURN`, and calls may nest). The main dependency-density
+traces (from `gen_trace.c` in `src/inorder/`) never contain `CALL` or
+`RETURN` -- they're pure straight-line-with-branches traces, and the
+in-order baseline simulator is not expected to execute `CALL`/`RETURN`.
 
 ## Register Conventions
 

@@ -12,12 +12,13 @@ Approach*, Chapter 3.
 ## Structure
 
 ```
-shared/             Canonical latencies.h and TRACE_FORMAT.md, reused
-                     by every simulator stage below so IPC comparisons
-                     stay valid across the whole project.
+shared/             Canonical latencies.h, TRACE_FORMAT.md, and
+                     branch_resolve.h, reused by every simulator stage
+                     below so results stay comparable across the whole
+                     project.
 src/inorder/         In-order scalar 5-stage pipeline baseline. DONE.
 src/branch_predict/  Local, global (gshare), and tournament branch
-                     predictors + BTB + RAS. Not started.
+                     predictors + BTB + RAS. DONE.
 src/tomasulo/        Tomasulo's algorithm: reservation stations,
                      register status table, CDB. Not started.
 src/rob_spec/        Reorder buffer + speculative execution, built on
@@ -34,7 +35,27 @@ docs/                Design notes and write-ups.
   multi-cycle EX ops (single EX unit), predict-not-taken branch
   resolution. `make run` builds it, generates traces at several RAW
   dependency densities, and reports IPC.
-- **Branch prediction** — not started.
+
+- **Branch prediction** — built, validated. Local, gshare (global), and
+  tournament direction predictors; BTB target cache; RAS. `make run-bp`
+  builds and runs three benchmark types:
+  - *loop-periodic* (`gen_trace_loops.c`) — the primary direction-
+    predictor benchmark. Branch outcome depends on dynamic visit count
+    (classic loop-exit pattern), not a static field, so local/global/
+    tournament actually differ. Result: local far outperforms global
+    (aliasing across many independent loops sharing one GHR-indexed
+    table), and tournament correctly tracks local rather than dragging
+    global's failure along.
+  - *call/return* (`gen_trace_calls.c`) — RAS benchmark. RAS achieves
+    ~0% misprediction vs. a naive BTB-only predictor's ~98%, since a
+    single `RETURN` instruction is reached from many call sites with
+    genuinely different correct targets.
+  - *plain dependency-density* (`gen_trace.c`, reused from the in-order
+    baseline) — included for reference, but branch behavior there is a
+    static function of `src1` and is NOT affected by `dep_percent` at
+    all, so these traces don't meaningfully differentiate predictors.
+    Documented as a known limitation rather than hidden.
+
 - **Tomasulo (renaming only, no ROB)** — not started.
 - **ROB + speculation** — not started. This is the project's end goal:
   a full OOO engine, whiteboard-traceable, measured against the
@@ -45,6 +66,7 @@ docs/                Design notes and write-ups.
 ```bash
 make run                       # build, generate traces, run in-order sim
 make run NUM_INSTR=20000       # larger traces
+make run-bp                    # build & run branch predictor benchmarks
 ```
 
 ## Design Principle
