@@ -18,12 +18,23 @@
  * its period elapses -- no CALL/RETURN or explicit control needed.
  *
  * Usage:
- *   gen_trace_loops <num_loops> <body_len> <output_file> [seed]
+ *   gen_trace_loops <num_loops> <body_len> <output_file> [seed] [outer_iters]
  *
- *   num_loops : how many independent loop constructs to emit
- *   body_len  : instructions in each loop's body, before the exit branch
+ *   num_loops   : how many independent loop constructs to emit
+ *   body_len    : instructions in each loop's body, before the exit branch
  *   output_file : path to write the trace to
- *   seed      : optional RNG seed (default 42)
+ *   seed        : optional RNG seed (default 42)
+ *   outer_iters : optional outer repeat count (default 30)
+ *
+ * Without outer_iters, each of the num_loops branches executes only its
+ * own period (3..10) times in the ENTIRE program -- nowhere near enough
+ * dynamic visits for a table-based predictor to converge (every GHR^PC
+ * or per-PC index gets touched once or twice, then the trace ends). The
+ * outer_iters wrap re-runs the whole loop set that many times via one
+ * final backward branch (pc 0 -> end, period = outer_iters), so each
+ * inner branch gets ~outer_iters x its trip count worth of visits and
+ * predictors actually get to train. visit_count keeps incrementing
+ * across wraps, so each loop's periodic pattern continues seamlessly.
  *
  * Output has a "LOOP_PERIODIC" header line, parsed specially by
  * sim_branch_predict.c to select the periodic ground-truth model.
@@ -99,11 +110,15 @@ int main(int argc, char **argv) {
     int body_len = atoi(argv[2]);
     const char *outfile = argv[3];
     unsigned int seed = (argc >= 5) ? (unsigned int)atoi(argv[4]) : 42;
+    int outer_iters = (argc >= 6) ? atoi(argv[5]) : 30;
 
     if (num_loops <= 0) { fprintf(stderr, "num_loops must be positive\n"); return 1; }
     if (body_len < 1)   { fprintf(stderr, "body_len must be >= 1\n"); return 1; }
+    if (outer_iters < 1) { fprintf(stderr, "outer_iters must be >= 1\n"); return 1; }
 
     srand(seed);
+
+    int program_start = out_len; /* 0 -- the outer wrap branch's target */
 
     for (int L = 0; L < num_loops; L++) {
         int loop_start = out_len;
@@ -117,6 +132,15 @@ int main(int argc, char **argv) {
         emit(OP_BRANCH, -1, src1, -1, loop_start);
     }
 
+    /* Outer wrap: re-run the whole loop set outer_iters times so every
+     * inner branch accumulates enough dynamic visits to train a
+     * predictor. src2 = outer_iters selects the explicit-trip-count form
+     * of resolve_branch_taken_periodic() (src1 is irrelevant here since
+     * src2 > 0 takes precedence). */
+    if (outer_iters > 1) {
+        emit(OP_BRANCH, -1, 0, outer_iters, program_start);
+    }
+
     FILE *f = fopen(outfile, "w");
     if (!f) { perror("fopen"); return 1; }
     fprintf(f, "LOOP_PERIODIC\n");
@@ -128,7 +152,7 @@ int main(int argc, char **argv) {
     }
     fclose(f);
 
-    fprintf(stderr, "Generated %d instructions (%d loops, body_len=%d) -> %s\n",
-            out_len, num_loops, body_len, outfile);
+    fprintf(stderr, "Generated %d instructions (%d loops, body_len=%d, outer_iters=%d) -> %s\n",
+            out_len, num_loops, body_len, outer_iters, outfile);
     return 0;
 }
