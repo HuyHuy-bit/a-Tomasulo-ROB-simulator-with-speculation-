@@ -64,7 +64,11 @@ typedef struct {
 
 static inline void local_init(local_predictor_t *p) {
     memset(p, 0, sizeof(*p));
-    for (int i = 0; i < LOCAL_PHT_SIZE; i++) p->pht[i] = 1; /* weakly not-taken */
+    /* Weakly TAKEN, not weakly not-taken: a cold 2-bit counter is a pure
+     * guess either way, and every benchmark trace in this project is
+     * taken-majority (loop bodies, if-chains), so this removes a
+     * systematic cold-start penalty rather than introducing a bias. */
+    for (int i = 0; i < LOCAL_PHT_SIZE; i++) p->pht[i] = 2;
 }
 
 static inline int local_index_bht(int pc) { return pc & LOCAL_PHT_MASK; }
@@ -83,22 +87,29 @@ static inline void local_update(local_predictor_t *p, int pc, int taken) {
 }
 
 /* ================= GSHARE (GLOBAL) PREDICTOR ================= */
-#define GLOBAL_HIST_BITS 12
-#define GLOBAL_PHT_SIZE (1 << GLOBAL_HIST_BITS)
-#define GLOBAL_HIST_MASK (GLOBAL_PHT_SIZE - 1)
+/* GHR width and PHT size are independent knobs: a shorter history
+ * converges faster (fewer distinct indices to train) while the table can
+ * stay large enough to avoid destructive aliasing between unrelated PCs.
+ * Previously these were the same constant, so history length could not
+ * be tuned without also resizing (and re-training) the whole table. */
+#define GLOBAL_HIST_BITS 10
+#define GLOBAL_HIST_MASK ((1u << GLOBAL_HIST_BITS) - 1)
+#define GLOBAL_PHT_BITS 12
+#define GLOBAL_PHT_SIZE (1 << GLOBAL_PHT_BITS)
+#define GLOBAL_PHT_MASK (GLOBAL_PHT_SIZE - 1)
 
 typedef struct {
-    uint32_t ghr;                    /* global history register */
+    uint32_t ghr;                    /* global history register (GLOBAL_HIST_BITS wide) */
     uint8_t  pht[GLOBAL_PHT_SIZE];   /* indexed by ghr XOR pc bits */
 } global_predictor_t;
 
 static inline void global_init(global_predictor_t *p) {
     memset(p, 0, sizeof(*p));
-    for (int i = 0; i < GLOBAL_PHT_SIZE; i++) p->pht[i] = 1;
+    for (int i = 0; i < GLOBAL_PHT_SIZE; i++) p->pht[i] = 2; /* weakly taken, see local_init */
 }
 
 static inline int global_index(global_predictor_t *p, int pc) {
-    return (p->ghr ^ (uint32_t)pc) & GLOBAL_HIST_MASK;
+    return (p->ghr ^ (uint32_t)pc) & GLOBAL_PHT_MASK;
 }
 
 static inline int global_predict(global_predictor_t *p, int pc) {
