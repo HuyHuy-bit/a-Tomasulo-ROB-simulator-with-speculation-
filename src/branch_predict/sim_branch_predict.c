@@ -5,7 +5,7 @@
  * predictors, plus BTB and RAS target predictors, against ground-truth
  * control flow.
  *
- * Three trace modes, auto-detected from the file's first line:
+ * Four trace modes, auto-detected from the file's first line:
  *
  *   1. Plain dependency-density traces (from src/inorder/gen_trace.c):
  *      first line is a normal instruction. These contain BRANCH but no
@@ -19,14 +19,34 @@
  *      "LOOP_PERIODIC". Every branch is a loop-exit whose outcome
  *      depends on how many times it's been dynamically visited (see
  *      resolve_branch_taken_periodic()) -- a realistic, genuinely
- *      learnable pattern. This is the primary benchmark for comparing
- *      local/global/tournament direction-prediction accuracy.
+ *      learnable pattern, PROVIDED the trace wraps enough times for the
+ *      predictor tables to actually train (see gen_trace_loops.c's
+ *      outer_iters). Every branch's outcome here depends only on ITS
+ *      OWN visit count -- there is no cross-branch correlation, so
+ *      local is structurally favored and global can never win on this
+ *      benchmark alone. That's what mode 4 is for.
  *
  *   3. Call/return traces (from gen_trace_calls.c): first line is
  *      "MAIN_LEN <n>". These contain CALL/RETURN but no BRANCH (by
  *      construction, see gen_trace_calls.c). RAS accuracy is measured,
  *      alongside a naive "BTB-only" return-target predictor for
  *      comparison, to demonstrate why RAS is needed.
+ *
+ *   4. Correlated traces (from gen_trace_correlated.c): first line is
+ *      "CORRELATED". Groups of leader branches (independent, ~50/50)
+ *      followed by a follower branch whose outcome is a pure function
+ *      of the preceding leaders' actual outcomes (see
+ *      resolve_branch_taken_correlated()) -- the textbook case a global
+ *      (gshare) predictor exists for, and the one benchmark in this
+ *      project where global can legitimately beat local. A shadow
+ *      true-outcome global history (true_ghr, NOT any predictor's own
+ *      GHR) is threaded through so the ground-truth model is graded
+ *      fairly regardless of what the predictors under test believe.
+ *      Leader/follower branches carry branch_target == -1 (no real
+ *      control-flow edge -- they exist purely to be predicted); the
+ *      trace's outer wrap branch (see gen_trace_correlated.c) has a
+ *      real target and uses the periodic ground-truth model instead, to
+ *      make the whole group set repeat.
  *
  * Usage:
  *   sim_branch_predict <trace_file>
@@ -53,13 +73,15 @@ static instr_t prog[MAX_INSTR];
 static int prog_len = 0;
 static int main_len = -1;       /* >= 0 => call/return trace */
 static int is_loop_periodic = 0; /* 1 => loop-periodic trace */
-static long visit_count[MAX_INSTR]; /* per-pc dynamic visit counter, loop-periodic mode only */
+static int is_correlated = 0;    /* 1 => correlated trace */
+static long visit_count[MAX_INSTR]; /* per-pc dynamic visit counter, loop-periodic/correlated modes only */
 
 static void load_trace(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) { perror("fopen"); exit(1); }
 
-    /* Peek first token to detect a header line (MAIN_LEN or LOOP_PERIODIC). */
+    /* Peek first token to detect a header line (MAIN_LEN, LOOP_PERIODIC,
+     * or CORRELATED). */
     char first_word[32];
     long pos = ftell(f);
     if (fscanf(f, "%31s", first_word) == 1 && strcmp(first_word, "MAIN_LEN") == 0) {
@@ -69,6 +91,8 @@ static void load_trace(const char *path) {
         }
     } else if (strcmp(first_word, "LOOP_PERIODIC") == 0) {
         is_loop_periodic = 1;
+    } else if (strcmp(first_word, "CORRELATED") == 0) {
+        is_correlated = 1;
     } else {
         fseek(f, pos, SEEK_SET); /* not a header line, rewind */
     }
@@ -123,21 +147,27 @@ int main(int argc, char **argv) {
     int pc = 0;
     long dynamic_instrs = 0;
     int is_call_trace = (main_len >= 0);
+    /* Shadow global history of ACTUAL branch outcomes (correlated mode
+     * only) -- never a predictor's own GHR, so the ground-truth model
+     * is graded fairly no matter what the predictors under test believe. */
+    unsigned int true_ghr = 0;
 
     /* Termination differs per trace mode:
      *  - call/return: DAG call graph, no branches at all by
      *    construction -- terminates naturally once main completes with
      *    an empty call stack.
-     *  - loop-periodic: every branch is self-terminating (periodic
-     *    ground truth eventually goes not-taken, falling into the next
-     *    loop), so it terminates naturally once pc runs off the array.
+     *  - loop-periodic / correlated: every branch that actually redirects
+     *    control flow is self-terminating (periodic ground truth
+     *    eventually goes not-taken, falling into the next loop/group or
+     *    off the end of the outer wrap), so it terminates naturally once
+     *    pc runs off the array.
      *  - plain dependency-density: branches are a deterministic pure
      *    function of src1 alone (see resolve_branch_taken()), so a
      *    backward-taken branch would loop forever if we waited for pc
      *    to leave array bounds -- run a fixed dynamic instruction
      *    budget instead, exactly like sim_inorder.c's
      *    "while (committed < prog_len)". */
-    int self_terminating = is_call_trace || is_loop_periodic;
+    int self_terminating = is_call_trace || is_loop_periodic || is_correlated;
     long dynamic_budget = self_terminating ? -1 : (long)prog_len;
 
     while (1) {
@@ -148,7 +178,11 @@ int main(int argc, char **argv) {
             break;
         }
         if (!self_terminating && dynamic_instrs >= dynamic_budget) break;
-        if (dynamic_instrs > 20L * prog_len + 100000) {
+        /* Loop/correlated traces legitimately re-execute their whole body
+         * outer_iters times (see gen_trace_loops.c / gen_trace_correlated.c),
+         * so the budget here is generous on purpose -- it's a non-
+         * convergence guard, not a normal exit path. */
+        if (dynamic_instrs > 200L * prog_len + 1000000) {
             fprintf(stderr, "watchdog: simulation not converging, aborting\n");
             return 1;
         }
@@ -161,8 +195,17 @@ int main(int argc, char **argv) {
             int global_pred = global_predict(&glob, pc);
             int tourney_pred = tournament_predict(&tourney, pc);
             int actual;
-            if (is_loop_periodic) {
-                actual = resolve_branch_taken_periodic(ins->src1, visit_count[pc]);
+            /* branch_target == -1 marks a correlated leader/follower --
+             * a pure predictor-accuracy test with no real control-flow
+             * edge (see gen_trace_correlated.c). Any other branch
+             * (loop-periodic branches, and correlated's own outer wrap)
+             * has a real target and uses the periodic ground-truth model. */
+            if (is_correlated && ins->branch_target < 0) {
+                actual = resolve_branch_taken_correlated(ins->src1, ins->src2, true_ghr, visit_count[pc]);
+                visit_count[pc]++;
+                true_ghr = (true_ghr << 1) | (unsigned int)(actual ? 1 : 0);
+            } else if (is_loop_periodic || is_correlated) {
+                actual = resolve_branch_taken_periodic(ins->src1, ins->src2, visit_count[pc]);
                 visit_count[pc]++;
             } else {
                 actual = resolve_branch_taken(ins->src1);
@@ -177,7 +220,11 @@ int main(int argc, char **argv) {
             global_update(&glob, pc, actual);
             tournament_update(&tourney, pc, actual);
 
-            if (actual) {
+            /* Only branches with a real target participate in BTB target
+             * testing / redirect pc -- correlated leaders/followers have
+             * no real target (branch_target == -1) and always fall
+             * through, regardless of their predicted-taken outcome. */
+            if (actual && ins->branch_target >= 0) {
                 btb_target_checks++;
                 int predicted_target = btb_predict(&btb, pc);
                 if (predicted_target != ins->branch_target) btb_target_misses++;
@@ -224,6 +271,7 @@ int main(int argc, char **argv) {
     printf("=== sim_branch_predict results ===\n");
     const char *mode_label = is_call_trace ? "call/return"
                             : is_loop_periodic ? "loop-periodic"
+                            : is_correlated ? "correlated"
                             : "plain dependency-density";
     printf("trace: %s (%s)\n", argv[1], mode_label);
     printf("dynamic instructions executed: %ld\n", dynamic_instrs);
