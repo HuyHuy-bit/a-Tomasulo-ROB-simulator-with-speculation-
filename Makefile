@@ -15,7 +15,10 @@ GEN_CALLS = $(BP)/gen_trace_calls
 GEN_LOOPS = $(BP)/gen_trace_loops
 SIM_BP = $(BP)/sim_branch_predict
 
-.PHONY: all build gen run clean build-bp run-bp
+TOMASULO = src/tomasulo
+SIM_TOMASULO = $(TOMASULO)/sim_tomasulo
+
+.PHONY: all build gen run clean build-bp run-bp build-tomasulo run-tomasulo
 
 all: build
 
@@ -70,6 +73,14 @@ run-bp: build-bp gen
 	$(SIM_BP) $(TRACES)/trace_dep10.txt
 	$(SIM_BP) $(TRACES)/trace_dep90.txt
 
+build-tomasulo: $(SIM_TOMASULO)
+
+$(SIM_TOMASULO): $(TOMASULO)/sim_tomasulo.c $(TOMASULO)/reservation_station.h $(SHARED)/latencies.h
+	$(CC) $(CFLAGS) -I$(SHARED) -o $(SIM_TOMASULO) $(TOMASULO)/sim_tomasulo.c
+
+run-tomasulo: build-tomasulo
+	$(SIM_TOMASULO) $(TOMASULO)/tomasulo_demo.txt
+
 clean:
-	rm -f $(GEN) $(SIM) $(GEN_CALLS) $(GEN_LOOPS) $(SIM_BP)
+	rm -f $(GEN) $(SIM) $(GEN_CALLS) $(GEN_LOOPS) $(SIM_BP) $(SIM_TOMASULO)
 	rm -rf $(TRACES)
