@@ -2,6 +2,8 @@ src/inorder/gen_trace
 src/inorder/sim_inorder
 src/branch_predict/gen_trace_calls
 src/branch_predict/gen_trace_loops
+src/branch_predict/gen_trace_correlated
 src/branch_predict/sim_branch_predict
+src/branch_predict/test_predictors
 src/tomasulo/sim_tomasulo
 traces/
