@@ -13,12 +13,14 @@ SEED ?= 42
 BP = src/branch_predict
 GEN_CALLS = $(BP)/gen_trace_calls
 GEN_LOOPS = $(BP)/gen_trace_loops
+GEN_CORRELATED = $(BP)/gen_trace_correlated
 SIM_BP = $(BP)/sim_branch_predict
+TEST_PREDICTORS = $(BP)/test_predictors
 
 TOMASULO = src/tomasulo
 SIM_TOMASULO = $(TOMASULO)/sim_tomasulo
 
-.PHONY: all build gen run clean build-bp run-bp build-tomasulo run-tomasulo
+.PHONY: all build gen run clean build-bp run-bp build-tomasulo run-tomasulo compare check
 
 all: build
 
@@ -50,7 +52,7 @@ run: gen
 	@echo "--- dep_percent=90 ---"
 	$(SIM) $(TRACES)/trace_dep90.txt
 
-build-bp: $(GEN_CALLS) $(GEN_LOOPS) $(SIM_BP)
+build-bp: $(GEN_CALLS) $(GEN_LOOPS) $(GEN_CORRELATED) $(SIM_BP) $(TEST_PREDICTORS)
 
 $(GEN_CALLS): $(BP)/gen_trace_calls.c $(SHARED)/latencies.h
 	$(CC) $(CFLAGS) -I$(SHARED) -o $(GEN_CALLS) $(BP)/gen_trace_calls.c
@@ -58,15 +60,24 @@ $(GEN_CALLS): $(BP)/gen_trace_calls.c $(SHARED)/latencies.h
 $(GEN_LOOPS): $(BP)/gen_trace_loops.c $(SHARED)/latencies.h
 	$(CC) $(CFLAGS) -I$(SHARED) -o $(GEN_LOOPS) $(BP)/gen_trace_loops.c
 
+$(GEN_CORRELATED): $(BP)/gen_trace_correlated.c $(SHARED)/latencies.h
+	$(CC) $(CFLAGS) -I$(SHARED) -o $(GEN_CORRELATED) $(BP)/gen_trace_correlated.c
+
 $(SIM_BP): $(BP)/sim_branch_predict.c $(BP)/predictors.h $(SHARED)/latencies.h $(SHARED)/branch_resolve.h
 	$(CC) $(CFLAGS) -I$(SHARED) -o $(SIM_BP) $(BP)/sim_branch_predict.c
+
+$(TEST_PREDICTORS): $(BP)/test_predictors.c $(BP)/predictors.h
+	$(CC) $(CFLAGS) -I$(SHARED) -o $(TEST_PREDICTORS) $(BP)/test_predictors.c
 
 run-bp: build-bp gen
 	mkdir -p $(TRACES)
 	$(GEN_LOOPS) 200 20 $(TRACES)/trace_loops.txt $(SEED)
+	$(GEN_CORRELATED) 200 3 15 $(TRACES)/trace_correlated.txt $(SEED)
 	$(GEN_CALLS) 10 10 30 $(TRACES)/trace_calls.txt $(SEED)
-	@echo "--- loop-periodic (primary direction-predictor benchmark) ---"
+	@echo "--- loop-periodic (per-branch pattern; no cross-branch correlation) ---"
 	$(SIM_BP) $(TRACES)/trace_loops.txt
+	@echo "--- correlated (global-history pattern; the benchmark gshare exists for) ---"
+	$(SIM_BP) $(TRACES)/trace_correlated.txt
 	@echo "--- call/return (RAS benchmark) ---"
 	$(SIM_BP) $(TRACES)/trace_calls.txt
 	@echo "--- plain dependency-density traces (for reference; branches unaffected by dep_percent) ---"
@@ -75,12 +86,27 @@ run-bp: build-bp gen
 
 build-tomasulo: $(SIM_TOMASULO)
 
-$(SIM_TOMASULO): $(TOMASULO)/sim_tomasulo.c $(TOMASULO)/reservation_station.h $(SHARED)/latencies.h
+$(SIM_TOMASULO): $(TOMASULO)/sim_tomasulo.c $(TOMASULO)/reservation_station.h $(SHARED)/latencies.h $(SHARED)/branch_resolve.h
 	$(CC) $(CFLAGS) -I$(SHARED) -o $(SIM_TOMASULO) $(TOMASULO)/sim_tomasulo.c
 
 run-tomasulo: build-tomasulo
 	$(SIM_TOMASULO) $(TOMASULO)/tomasulo_demo.txt
 
+compare: build-tomasulo build gen
+	@echo "--- IPC: sim_inorder vs sim_tomasulo (default 1-wide config) ---"
+	@for d in 10 30 50 70 90; do \
+		echo "dep$$d:"; \
+		echo -n "  in-order:  "; $(SIM) $(TRACES)/trace_dep$$d.txt | grep '^IPC'; \
+		echo -n "  tomasulo:  "; $(SIM_TOMASULO) $(TRACES)/trace_dep$$d.txt | grep '^IPC'; \
+	done
+
+check: build-bp build-tomasulo
+	@echo "--- predictor self-check (local/global qualitative behavior) ---"
+	$(TEST_PREDICTORS)
+	@echo "--- tomasulo demo regression (must match hand-verified golden output) ---"
+	$(SIM_TOMASULO) $(TOMASULO)/tomasulo_demo.txt > /tmp/tomasulo_demo.actual
+	diff -u $(TOMASULO)/tomasulo_demo.expected /tmp/tomasulo_demo.actual && echo "OK: demo output matches golden file"
+
 clean:
-	rm -f $(GEN) $(SIM) $(GEN_CALLS) $(GEN_LOOPS) $(SIM_BP) $(SIM_TOMASULO)
+	rm -f $(GEN) $(SIM) $(GEN_CALLS) $(GEN_LOOPS) $(GEN_CORRELATED) $(SIM_BP) $(TEST_PREDICTORS) $(SIM_TOMASULO)
 	rm -rf $(TRACES)
