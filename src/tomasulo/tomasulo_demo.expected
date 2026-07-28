@@ -1,0 +1,25 @@
+=== sim_tomasulo: instruction status table ===
+trace: src/tomasulo/tomasulo_demo.txt (6 instructions)
+
+pc   op       dst,s1,s2     Issue ExecSt ExecCp WriteB
+0    LOAD     r1,r2,r-1         1      2      4      5
+1    MUL      r6,r1,r1          2      5      8      9
+2    ALU      r3,r4,r5          3      4      5      6
+3    DIV      r7,r1,r6          4      9     19     20
+4    ALU      r6,r3,r3          5      6      7      8
+5    ALU      r8,r6,r2          6      8      9     10
+
+=== summary ===
+trace: src/tomasulo/tomasulo_demo.txt
+config: cdb_width=1 issue_width=1 rs_scale=1
+total cycles: 20
+instructions: 6
+IPC: 0.3000
+issue stalls (branch unresolved): 0
+issue stalls (RS_ALU full): 0
+issue stalls (RS_MULDIV full): 0
+issue stalls (RS_LOAD full): 0
+issue stalls (RS_STORE full): 0
+issue stalls (RS_BRANCH full): 0
+CDB contention cycles (more results ready than CDB width): 0
+CDB idle cycles (no result ready): 14
