@@ -23,7 +23,7 @@ src/tomasulo/        Tomasulo's algorithm: reservation stations,
                      register status table, CDB. DONE.
 src/rob_spec/        Reorder buffer + speculative execution, built on
                      top of tomasulo/, integrating the tournament
-                     predictor from branch_predict/. Not started.
+                     predictor from branch_predict/. DONE.
 traces/              Generated synthetic instruction traces.
 docs/                Design notes and write-ups.
 ```
@@ -121,9 +121,43 @@ docs/                Design notes and write-ups.
   IPC past 1.0 (e.g. dep50: 0.74 -> 1.39), confirming from the printed
   stall-cycle breakdown that the single CDB was the binding constraint.
 
-- **ROB + speculation** — not started. This is the project's end goal:
-  a full OOO engine, whiteboard-traceable, measured against the
-  in-order baseline's IPC.
+- **ROB + speculation** — built, validated. `src/rob_spec/` adds a
+  reorder buffer and real speculation on top of the Tomasulo core it
+  reuses directly (`reservation_station.h`) plus the tournament
+  predictor it reuses directly (`predictors.h`) — no forked copies.
+  Renaming now points at ROB slots, results write into the ROB rather
+  than the register file, and commit is strictly in program order from
+  the ROB head. A BRANCH no longer stalls issue: it is predicted and
+  execution runs past it speculatively. When the branch resolves and the
+  prediction was wrong, every younger RS/ROB entry is discarded and the
+  register map is rolled back from a checkpoint taken at that branch's
+  issue. `make run-rob` runs the 6-instruction demo; because that demo
+  has no branches, its Issue/ExecSt/ExecCp/WriteB columns and IPC match
+  `sim_tomasulo` exactly, with an added Commit column showing in-order
+  retirement lagging out-of-order writeback.
+
+  Correctness is enforced by an assertion in the commit path: an
+  independent walker recomputes the non-speculative instruction stream
+  from `shared/branch_resolve.h`, and every committed instruction must
+  match it. Any checkpoint, squash, or rename bug diverges immediately
+  rather than silently producing a plausible-but-wrong IPC. `make check`
+  runs this across four configurations (`1 1 1 4` through `4 4 4 64`),
+  which is what caught the three real bugs found while building it:
+  restoring a checkpoint could resurrect a tag that had already
+  committed and freed its ROB slot; a consumer issued between a
+  producer's writeback and its commit would wait forever for a CDB
+  broadcast that had already happened; and squashes had to rebuild the
+  ROB before recomputing the register map, not after.
+
+  `make compare` now reports all three engines. In-order → Tomasulo →
+  ROB is monotonic at every dependency density (dep10: 0.57 → 0.79 →
+  0.85; dep90: 0.51 → 0.69 → 0.75). Speculation's win is smaller than
+  renaming's here because these traces are only ~12% branches and the
+  tournament predictor already hits ~95% on them, so there is not much
+  branch stall left to remove. Widening the machine is where the ROB
+  pays off — `sim_rob <trace> 4 4 4 64` reaches IPC 2.12 on dep50 vs
+  0.80 at 1-wide, since in-order commit is what makes a wide window
+  safe to keep full.
 
 ## Build & Run
 
@@ -132,11 +166,16 @@ make run                       # build, generate traces, run in-order sim
 make run NUM_INSTR=20000       # larger traces
 make run-bp                    # build & run branch predictor benchmarks
 make run-tomasulo              # build & run Tomasulo demo (6-instr status table)
-make compare                   # sim_inorder vs sim_tomasulo IPC, side by side
-make check                     # predictor regression asserts + Tomasulo golden-file diff
+make run-rob                   # build & run ROB demo (adds in-order Commit column)
+make compare                   # in-order vs Tomasulo vs ROB IPC, side by side
+make check                     # predictor asserts + Tomasulo golden file + ROB speculation check
 
-# sim_tomasulo also takes optional width/scale args (all default to 1):
+# sim_tomasulo takes optional width/scale args (all default to 1):
 src/tomasulo/sim_tomasulo traces/trace_dep50.txt <cdb_width> <issue_width> <rs_scale>
+
+# sim_rob takes the same plus ROB size (default 16):
+src/rob_spec/sim_rob traces/trace_dep50.txt <cdb_width> <issue_width> <rs_scale> <rob_size>
+src/rob_spec/sim_rob traces/trace_dep50.txt 4 4 4 64    # wide OOO: IPC 2.12
 ```
 
 ## Design Principle

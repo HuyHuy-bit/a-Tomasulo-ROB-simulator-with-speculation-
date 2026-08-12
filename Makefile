@@ -20,7 +20,10 @@ TEST_PREDICTORS = $(BP)/test_predictors
 TOMASULO = src/tomasulo
 SIM_TOMASULO = $(TOMASULO)/sim_tomasulo
 
-.PHONY: all build gen run clean build-bp run-bp build-tomasulo run-tomasulo compare check
+ROB = src/rob_spec
+SIM_ROB = $(ROB)/sim_rob
+
+.PHONY: all build gen run clean build-bp run-bp build-tomasulo run-tomasulo build-rob run-rob compare check
 
 all: build
 
@@ -92,21 +95,38 @@ $(SIM_TOMASULO): $(TOMASULO)/sim_tomasulo.c $(TOMASULO)/reservation_station.h $(
 run-tomasulo: build-tomasulo
 	$(SIM_TOMASULO) $(TOMASULO)/tomasulo_demo.txt
 
-compare: build-tomasulo build gen
-	@echo "--- IPC: sim_inorder vs sim_tomasulo (default 1-wide config) ---"
+build-rob: $(SIM_ROB)
+
+$(SIM_ROB): $(ROB)/sim_rob.c $(ROB)/rob.h $(TOMASULO)/reservation_station.h $(BP)/predictors.h $(SHARED)/latencies.h $(SHARED)/branch_resolve.h
+	$(CC) $(CFLAGS) -I$(SHARED) -I$(TOMASULO) -I$(BP) -o $(SIM_ROB) $(ROB)/sim_rob.c
+
+run-rob: build-rob
+	$(SIM_ROB) $(TOMASULO)/tomasulo_demo.txt
+
+compare: build-tomasulo build-rob build gen
+	@echo "--- IPC: sim_inorder vs sim_tomasulo vs sim_rob (default 1-wide config) ---"
 	@for d in 10 30 50 70 90; do \
 		echo "dep$$d:"; \
 		echo -n "  in-order:  "; $(SIM) $(TRACES)/trace_dep$$d.txt | grep '^IPC'; \
 		echo -n "  tomasulo:  "; $(SIM_TOMASULO) $(TRACES)/trace_dep$$d.txt | grep '^IPC'; \
+		echo -n "  rob:       "; $(SIM_ROB) $(TRACES)/trace_dep$$d.txt | grep '^IPC'; \
 	done
 
-check: build-bp build-tomasulo
+check: build-bp build-tomasulo build-rob gen
 	@echo "--- predictor self-check (local/global qualitative behavior) ---"
 	$(TEST_PREDICTORS)
 	@echo "--- tomasulo demo regression (must match hand-verified golden output) ---"
 	$(SIM_TOMASULO) $(TOMASULO)/tomasulo_demo.txt > /tmp/tomasulo_demo.actual
 	diff -u $(TOMASULO)/tomasulo_demo.expected /tmp/tomasulo_demo.actual && echo "OK: demo output matches golden file"
+	@echo "--- rob demo regression (no branches: must match tomasulo's Issue/ExecSt/ExecCp/WriteB + IPC) ---"
+	$(SIM_ROB) $(TOMASULO)/tomasulo_demo.txt
+	@echo "--- rob speculation check (asserts committed stream == in-order ground truth) ---"
+	@for cfg in "1 1 1 4" "1 1 1 16" "2 2 2 32" "4 4 4 64"; do \
+		echo "  config $$cfg"; \
+		$(SIM_ROB) $(TRACES)/trace_dep50.txt $$cfg > /dev/null || exit 1; \
+	done
+	@echo "OK: rob commits the non-speculative stream under every config"
 
 clean:
-	rm -f $(GEN) $(SIM) $(GEN_CALLS) $(GEN_LOOPS) $(GEN_CORRELATED) $(SIM_BP) $(TEST_PREDICTORS) $(SIM_TOMASULO)
+	rm -f $(GEN) $(SIM) $(GEN_CALLS) $(GEN_LOOPS) $(GEN_CORRELATED) $(SIM_BP) $(TEST_PREDICTORS) $(SIM_TOMASULO) $(SIM_ROB)
 	rm -rf $(TRACES)

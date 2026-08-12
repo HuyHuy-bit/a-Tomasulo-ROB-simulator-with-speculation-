@@ -7,3 +7,4 @@ src/branch_predict/sim_branch_predict
 src/branch_predict/test_predictors
 src/tomasulo/sim_tomasulo
 traces/
+src/rob_spec/sim_rob
