@@ -23,7 +23,7 @@ SIM_TOMASULO = $(TOMASULO)/sim_tomasulo
 ROB = src/rob_spec
 SIM_ROB = $(ROB)/sim_rob
 
-.PHONY: all build gen run clean build-bp run-bp build-tomasulo run-tomasulo build-rob run-rob compare check
+.PHONY: all build gen run clean build-bp run-bp build-tomasulo run-tomasulo build-rob run-rob compare check plot
 
 all: build
 
@@ -111,6 +111,9 @@ compare: build-tomasulo build-rob build gen
 		echo -n "  tomasulo:  "; $(SIM_TOMASULO) $(TRACES)/trace_dep$$d.txt | grep '^IPC'; \
 		echo -n "  rob:       "; $(SIM_ROB) $(TRACES)/trace_dep$$d.txt | grep '^IPC'; \
 	done
+
+plot: build build-tomasulo build-rob gen
+	python3 tools/plot_ipc.py
 
 check: build-bp build-tomasulo build-rob gen
 	@echo "--- predictor self-check (local/global qualitative behavior) ---"

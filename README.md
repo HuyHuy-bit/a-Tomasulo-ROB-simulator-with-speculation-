@@ -10,6 +10,13 @@ model, not an emulator.
 Reference: Hennessy & Patterson, *Computer Architecture: A Quantitative
 Approach*, Chapter 3.
 
+![IPC across the three engines and across machine widths](docs/ipc.png)
+
+**1.53x** IPC over the in-order baseline at dep50 (0.53 → 0.81, 1-wide),
+and **2.4x** more on top of that by widening the ROB machine to 4-wide
+(0.81 → 1.97), of which **+18.7%** comes from memory disambiguation
+rather than width. Regenerate with `make plot`.
+
 ## Structure
 
 ```
@@ -28,7 +35,9 @@ src/rob_spec/        Reorder buffer + speculative execution + load/store
                      from branch_predict/. DONE.
 traces/              Generated synthetic traces with controlled
                      dependency density.
-docs/                Design notes and write-ups.
+docs/                Design notes, write-ups, and ipc.png.
+tools/               plot_ipc.py, which regenerates ipc.png by running
+                     the simulators.
 ```
 
 ## Status
@@ -239,6 +248,7 @@ make run-rob                   # build & run ROB demo (adds in-order Commit colu
 make compare                   # in-order vs Tomasulo vs ROB IPC, side by side
 make check                     # predictor asserts + Tomasulo golden file + ROB
                                # speculation, LSQ demo, and load-value checks
+make plot                      # regenerate docs/ipc.png from live sim runs
 
 # sim_tomasulo takes optional width/scale args (all default to 1):
 src/tomasulo/sim_tomasulo traces/trace_dep50.txt <cdb_width> <issue_width> <rs_scale>
