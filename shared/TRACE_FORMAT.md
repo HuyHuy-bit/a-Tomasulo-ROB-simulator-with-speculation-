@@ -10,7 +10,7 @@ both simulators is what makes IPC comparisons between them valid.
 Plain text, one instruction per line, space-separated fields:
 
 ```
-<pc> <op_class> <dst> <src1> <src2> <branch_target_or_-1>
+<pc> <op_class> <dst> <src1> <src2> <target_or_addr_or_-1>
 ```
 
 | Field              | Type   | Description                                                   |
@@ -20,17 +20,17 @@ Plain text, one instruction per line, space-separated fields:
 | `dst`               | int    | Destination register number (0-31), or `-1` if none            |
 | `src1`             | int    | Source register 1 (0-31), or `-1` if none                      |
 | `src2`             | int    | Source register 2 (0-31), or `-1` if none                      |
-| `branch_target`    | int    | Target PC if `op_class == BRANCH`, else `-1`                    |
+| `target_or_addr`   | int    | Target PC if `op_class` is `BRANCH`/`CALL`; data address if `LOAD`/`STORE`; `-1` otherwise |
 
 ### Example
 
 ```
 0 ALU 3 1 2 -1
-1 LOAD 4 3 -1 -1
+1 LOAD 4 3 -1 12
 2 ALU 5 4 4 -1
 3 BRANCH -1 5 -1 7
 4 ALU 6 1 1 -1
-5 STORE -1 6 3 -1
+5 STORE -1 6 3 12
 6 MUL 7 6 6 -1
 7 ALU 8 7 1 -1
 ```
@@ -39,7 +39,14 @@ Plain text, one instruction per line, space-separated fields:
 
 - **ALU**: integer arithmetic/logic. Reads `src1`, `src2` (if present), writes `dst`.
 - **LOAD**: memory read. Reads `src1` as base address register, writes `dst`.
+  The last field holds the data address it reads. A simulator that models
+  memory ordering learns that address only once the base register is
+  available (address generation), not at issue.
 - **STORE**: memory write. Reads `src1` (base) and `src2` (data). No `dst`.
+  The last field holds the data address it writes. Address and data become
+  available independently: the address needs only `src1`, the data needs
+  `src2`, which is what creates the ambiguity window a load/store queue
+  has to resolve.
 - **MUL / DIV**: multi-cycle arithmetic. Reads `src1`, `src2`, writes `dst`.
 - **BRANCH**: control flow. Reads `src1` as condition register. `dst` is
   always `-1`. `branch_target` gives the taken-path PC; fall-through is
@@ -95,10 +102,17 @@ Tomasulo + ROB simulator. This keeps the trace format latency-agnostic —
 the same trace can be replayed under different latency assumptions
 without regenerating it.
 
-## Compatibility Note (Tomasulo + ROB forward-look)
+## Memory Addresses
 
-The Tomasulo + ROB simulator consumes this exact same trace format and
-the exact same `latencies.h`. No trace-format changes are anticipated;
-if any become necessary (e.g. encoding memory addresses for
-disambiguation), they will be added as new optional trailing fields so
-existing traces and the in-order simulator remain valid.
+`LOAD`/`STORE` addresses reuse the existing last field rather than adding
+a seventh one, so every simulator's six-field parser stays valid. The
+in-order, branch-predictor, and Tomasulo simulators read that field only
+for `BRANCH`/`CALL`, so they ignore it on memory ops; only `sim_rob`'s
+load/store queue reads it. A `-1` there means "address not modeled", and
+the load/store queue treats such an op as aliasing everything (the safe
+assumption) — which is why the hand-written `tomasulo_demo.txt` still
+runs unchanged.
+
+Addresses are drawn from a 64-entry working set by `gen_trace.c`, with
+30% of loads deliberately targeting a recently stored address, so that
+disambiguation and store-to-load forwarding actually get exercised.

@@ -8,6 +8,13 @@
  * committing at CDB time; a mispredicted branch is recovered by
  * restoring a register-map checkpoint taken at that branch's issue and
  * discarding every RS/ROB entry issued after it.
+ *
+ * Also holds the load/store queue: memory ops enter it in program order at
+ * issue, a memory op's address is generated once its base register is
+ * ready (not at issue), and a load may only execute once its ordering
+ * against every older store is decided -- either by disambiguation (the
+ * addresses provably differ) or by forwarding the store's data straight
+ * out of the queue.
  */
 
 #ifndef ROB_H
@@ -17,6 +24,17 @@
 #include "predictors.h"
 
 #define ROB_MAX_SIZE 256
+#define LSQ_SIZE ROB_MAX_SIZE  /* memory ops are a subset of ROB entries, so this never fills */
+
+/* Memory-ordering policy for loads, selected per run. */
+#define MEM_INORDER      0  /* conservative: a load waits for every older store */
+#define MEM_DISAMBIGUATE 1  /* a load passes older stores it provably does not alias */
+
+/* Why a load could not start executing this cycle. */
+#define LOAD_GO         0
+#define LOAD_WAIT_ORDER 1  /* MEM_INORDER: an older store is still unresolved */
+#define LOAD_WAIT_ADDR  2  /* an older store's address is not generated yet */
+#define LOAD_WAIT_DATA  3  /* an older store aliases and its data is not in the queue yet */
 
 typedef struct {
     int busy;
@@ -30,12 +48,24 @@ typedef struct {
 } rob_entry_t;
 
 typedef struct {
+    int busy;
+    int tag;             /* same monotonic tag as this instruction's RS/ROB entry */
+    int program_index;
+    int is_store;
+    int addr;            /* from the trace; -1 means "not modeled", i.e. aliases everything */
+    int addr_ready;      /* address generated (base register available) */
+    int data_ready;      /* stores: data operand present in the queue, so it can forward */
+    int value;
+} lsq_entry_t;
+
+typedef struct {
     tomasulo_state_t core;
     rob_entry_t rob[ROB_MAX_SIZE];
     int rob_size;
     int rob_head;
     int rob_tail;
     int rob_used;
+    lsq_entry_t lsq[LSQ_SIZE];
     tournament_predictor_t bp;
 } rob_state_t;
 
@@ -46,6 +76,7 @@ static inline void rob_init(rob_state_t *s, int rs_scale, int cdb_width, int iss
     if (rob_size > ROB_MAX_SIZE) rob_size = ROB_MAX_SIZE;
     s->rob_size = rob_size;
     s->rob_head = s->rob_tail = s->rob_used = 0;
+    memset(s->lsq, 0, sizeof(s->lsq));
     tournament_init(&s->bp);
 }
 
@@ -105,11 +136,67 @@ static inline void rob_squash_after(rob_state_t *s, rob_entry_t *branch) {
     s->rob_used = kept;
     s->rob_tail = (s->rob_head + kept) % s->rob_size;
 
+    for (int i = 0; i < LSQ_SIZE; i++)
+        if (s->lsq[i].busy && s->lsq[i].tag > branch_tag) s->lsq[i].busy = 0;
+
     for (int r = 0; r < NUM_REGS; r++) {
         if (s->core.register_status[r] <= branch_tag) continue;
         int old = branch->checkpoint[r];
         s->core.register_status[r] = (old && rob_find(s, old)) ? old : 0;
     }
+}
+
+/* ---------------- load/store queue ---------------- */
+
+/* ponytail: linear scans over LSQ_SIZE entries. Real hardware uses an
+ * address CAM; at a 256-entry window this is not worth the machinery. */
+static inline lsq_entry_t *lsq_alloc(rob_state_t *s, int tag, int program_index,
+                                     int is_store, int addr, int value) {
+    for (int i = 0; i < LSQ_SIZE; i++) {
+        lsq_entry_t *m = &s->lsq[i];
+        if (m->busy) continue;
+        m->busy = 1; m->tag = tag; m->program_index = program_index;
+        m->is_store = is_store; m->addr = addr; m->value = value;
+        m->addr_ready = 0; m->data_ready = 0;
+        return m;
+    }
+    return NULL;
+}
+
+static inline lsq_entry_t *lsq_find(rob_state_t *s, int tag) {
+    for (int i = 0; i < LSQ_SIZE; i++)
+        if (s->lsq[i].busy && s->lsq[i].tag == tag) return &s->lsq[i];
+    return NULL;
+}
+
+static inline void lsq_free(rob_state_t *s, int tag) {
+    lsq_entry_t *m = lsq_find(s, tag);
+    if (m) m->busy = 0;
+}
+
+/* A -1 address is unknown, so it must be assumed to alias. */
+static inline int lsq_addr_match(int a, int b) { return a < 0 || b < 0 || a == b; }
+
+/* Decides whether a load may execute now, and where its data comes from:
+ * the youngest older store that aliases it, else memory. */
+static inline int lsq_load_may_start(rob_state_t *s, lsq_entry_t *ld, int mem_mode,
+                                     int *value, int *forwarded) {
+    lsq_entry_t *src = NULL;
+    for (int i = 0; i < LSQ_SIZE; i++) {
+        lsq_entry_t *m = &s->lsq[i];
+        if (!m->busy || !m->is_store || m->tag > ld->tag) continue;
+        if (mem_mode == MEM_INORDER) {
+            if (!m->addr_ready || !m->data_ready) return LOAD_WAIT_ORDER;
+        } else if (!m->addr_ready) {
+            return LOAD_WAIT_ADDR;
+        }
+        if (!lsq_addr_match(m->addr, ld->addr)) continue;
+        if (!m->data_ready) return LOAD_WAIT_DATA;
+        if (!src || m->tag > src->tag) src = m;
+    }
+    *forwarded = (src != NULL);
+    *value = src ? src->value : 0;
+    return LOAD_GO;
 }
 
 static inline void rob_commit_advance(rob_state_t *s) {

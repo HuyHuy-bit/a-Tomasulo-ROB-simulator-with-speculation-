@@ -13,8 +13,14 @@
  * EXECUTE -> EXEC-START -> COMMIT (in-order, from ROB head) -> ISSUE
  * (predicts and speculates past branches instead of stalling).
  *
+ * Memory ordering goes through the load/store queue in rob.h. Stores write
+ * memory only at commit, so a load reads either the youngest older store
+ * still sitting in the queue (store-to-load forwarding) or memory. mem_mode
+ * picks the policy: 0 makes a load wait for every older store, 1 lets it
+ * pass the ones it provably does not alias.
+ *
  * Usage:
- *   sim_rob <trace_file> [cdb_width] [issue_width] [rs_scale] [rob_size]
+ *   sim_rob <trace_file> [cdb_width] [issue_width] [rs_scale] [rob_size] [mem_mode]
  */
 
 #include <stdio.h>
@@ -27,16 +33,20 @@
 
 #define MAX_INSTR 200000
 #define STATUS_TABLE_MAX 64
+#define MEM_SIZE 1024
 
 typedef struct {
     int pc;
     op_class_t cls;
     int dst, src1, src2;
     int branch_target;
+    int addr;            /* LOAD/STORE data address, -1 if the trace does not model one */
 } instr_t;
 
 static instr_t prog[MAX_INSTR];
 static int prog_len = 0;
+static int mem[MEM_SIZE];          /* architectural memory: written only at commit */
+static int load_value[MAX_INSTR];  /* what each load actually received, checked at commit */
 
 static void load_trace(const char *path) {
     FILE *f = fopen(path, "r");
@@ -59,10 +69,16 @@ static void load_trace(const char *path) {
             fprintf(stderr, "sim_rob does not model CALL/RETURN -- pc=%d\n", pc);
             exit(1);
         }
+        int is_mem = (cls == OP_LOAD || cls == OP_STORE);
+        if (is_mem && target >= MEM_SIZE) {
+            fprintf(stderr, "address %d at pc=%d exceeds modeled memory (%d)\n", target, pc, MEM_SIZE);
+            exit(1);
+        }
         instr_t *ins = &prog[prog_len++];
         ins->pc = pc; ins->cls = cls;
         ins->dst = dst; ins->src1 = src1; ins->src2 = src2;
         ins->branch_target = target;
+        ins->addr = is_mem ? target : -1;
     }
     fclose(f);
 }
@@ -72,13 +88,14 @@ static int t_writeback[MAX_INSTR], t_commit[MAX_INSTR];
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <trace_file> [cdb_width] [issue_width] [rs_scale] [rob_size]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <trace_file> [cdb_width] [issue_width] [rs_scale] [rob_size] [mem_mode]\n", argv[0]);
         return 1;
     }
     int cdb_width   = (argc >= 3) ? atoi(argv[2]) : 1;
     int issue_width = (argc >= 4) ? atoi(argv[3]) : 1;
     int rs_scale    = (argc >= 5) ? atoi(argv[4]) : 1;
     int rob_size    = (argc >= 6) ? atoi(argv[5]) : 16;
+    int mem_mode    = (argc >= 7) ? atoi(argv[6]) : MEM_DISAMBIGUATE;
 
     load_trace(argv[1]);
     if (prog_len == 0) { fprintf(stderr, "empty trace\n"); return 1; }
@@ -91,6 +108,9 @@ int main(int argc, char **argv) {
     long cycle = 0;
     long completed = 0;
     long branches_resolved = 0, mispredicts = 0, squashes = 0;
+
+    long forwards = 0, loads_checked = 0;
+    long load_stalls[4] = {0};
 
     long issue_stall_structural[RS_GROUP_NUM] = {0};
     long issue_stall_rob_full = 0;
@@ -201,21 +221,43 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* ---- EXEC-START ---- */
+        /* ---- EXEC-START (memory ops publish address/data to the LSQ first) ---- */
         for (int g = 0; g < RS_GROUP_NUM; g++) {
             for (int i = 0; i < st.core.rs_count[g]; i++) {
                 rs_entry_t *e = &st.core.stations[g][i];
-                if (e->busy && !e->started_execute && e->Qj == 0 && e->Qk == 0) {
-                    e->started_execute = 1;
-                    e->remaining_cycles = OP_LATENCY[e->op];
-                    e->exec_start_cycle = (int)cycle;
-                    t_exec_start[e->program_index] = (int)cycle;
-                    if (e->remaining_cycles == 0) {
-                        e->result_ready = 1;
-                        e->result_value = e->tag * 1000 + (int)cycle;
-                        e->exec_complete_cycle = (int)cycle;
-                        t_exec_complete[e->program_index] = (int)cycle;
-                    }
+                if (!e->busy || e->started_execute) continue;
+
+                int is_mem = (e->op == OP_LOAD || e->op == OP_STORE);
+                lsq_entry_t *m = is_mem ? lsq_find(&st, e->tag) : NULL;
+                if (m) {
+                    /* Address generation needs the base register only; a store's
+                     * data can arrive later, and that gap is the ambiguity window. */
+                    if (e->Qj == 0) m->addr_ready = 1;
+                    if (e->op == OP_STORE && e->Qk == 0) m->data_ready = 1;
+                }
+                if (e->Qj != 0 || e->Qk != 0) continue;
+
+                int forwarded = 0;
+                if (e->op == OP_LOAD) {
+                    int fwd_value = 0;
+                    int status = lsq_load_may_start(&st, m, mem_mode, &fwd_value, &forwarded);
+                    if (status != LOAD_GO) { load_stalls[status]++; continue; }
+                    int addr = prog[e->program_index].addr;
+                    load_value[e->program_index] = forwarded ? fwd_value
+                                                             : (addr >= 0 ? mem[addr] : 0);
+                    if (forwarded) forwards++;
+                    lsq_free(&st, e->tag); /* ordering settled; only pending stores still matter */
+                }
+
+                e->started_execute = 1;
+                e->remaining_cycles = forwarded ? 1 : OP_LATENCY[e->op]; /* forwarding skips the cache access */
+                e->exec_start_cycle = (int)cycle;
+                t_exec_start[e->program_index] = (int)cycle;
+                if (e->remaining_cycles == 0) {
+                    e->result_ready = 1;
+                    e->result_value = e->tag * 1000 + (int)cycle;
+                    e->exec_complete_cycle = (int)cycle;
+                    t_exec_complete[e->program_index] = (int)cycle;
                 }
             }
         }
@@ -231,6 +273,17 @@ int main(int argc, char **argv) {
             instr_t *vins = &prog[verify_pc];
             verify_pc = (vins->cls == OP_BRANCH && resolve_branch_taken(vins->src1))
                         ? vins->branch_target : verify_pc + 1;
+
+            /* Memory ordering is only correct if the value a load took at
+             * execute time -- forwarded or from memory -- is still what
+             * architectural memory holds when that load commits. */
+            if (vins->cls == OP_STORE) {
+                if (vins->addr >= 0) mem[vins->addr] = r->program_index + 1;
+                lsq_free(&st, r->tag);
+            } else if (vins->cls == OP_LOAD && vins->addr >= 0) {
+                assert(load_value[r->program_index] == mem[vins->addr]);
+                loads_checked++;
+            }
 
             if (r->dst_reg >= 0 && st.core.register_status[r->dst_reg] == r->tag) {
                 st.core.register_status[r->dst_reg] = 0;
@@ -280,6 +333,13 @@ int main(int argc, char **argv) {
             if (ins->dst >= 0) st.core.register_status[ins->dst] = tag;
 
             rob_alloc(&st, tag, fetch_pc, ins->dst, is_branch, predicted_taken);
+            if (ins->cls == OP_LOAD || ins->cls == OP_STORE) {
+                /* store value is a per-instruction stamp: the commit-time check
+                 * only needs to tell stores apart, not model real arithmetic. */
+                lsq_entry_t *m = lsq_alloc(&st, tag, fetch_pc, ins->cls == OP_STORE,
+                                            ins->addr, fetch_pc + 1);
+                assert(m != NULL);
+            }
 
             fetch_pc = is_branch ? (predicted_taken ? ins->branch_target : fetch_pc + 1) : fetch_pc + 1;
         }
@@ -303,8 +363,9 @@ int main(int argc, char **argv) {
 
     printf("=== summary ===\n");
     printf("trace: %s\n", argv[1]);
-    printf("config: cdb_width=%d issue_width=%d rs_scale=%d rob_size=%d\n",
-           st.core.cdb_width, st.core.issue_width, rs_scale < 1 ? 1 : rs_scale, st.rob_size);
+    printf("config: cdb_width=%d issue_width=%d rs_scale=%d rob_size=%d mem_mode=%d (%s)\n",
+           st.core.cdb_width, st.core.issue_width, rs_scale < 1 ? 1 : rs_scale, st.rob_size,
+           mem_mode, mem_mode == MEM_INORDER ? "in-order memory" : "disambiguate+forward");
     printf("total cycles: %ld\n", cycle);
     printf("instructions: %d\n", prog_len);
     printf("IPC: %.4f\n", (double)prog_len / (double)cycle);
@@ -319,6 +380,10 @@ int main(int argc, char **argv) {
         }
     }
     printf("issue stalls (ROB full): %ld\n", issue_stall_rob_full);
+    printf("store-to-load forwards: %ld  (loads value-checked at commit: %ld)\n",
+           forwards, loads_checked);
+    printf("load stalls -- older store unresolved: %ld  address unknown: %ld  aliased store data pending: %ld\n",
+           load_stalls[LOAD_WAIT_ORDER], load_stalls[LOAD_WAIT_ADDR], load_stalls[LOAD_WAIT_DATA]);
     printf("CDB contention cycles: %ld\n", cdb_contention_cycles);
     printf("CDB idle cycles: %ld\n", cdb_idle_cycles);
 

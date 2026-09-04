@@ -24,6 +24,10 @@
  *   to chew on.
  * - Op class mix (excluding branches) is weighted to look like a typical
  *   integer workload: mostly ALU, some loads/stores, a few MUL/DIV.
+ * - LOAD/STORE carry a data address in the trace's last field (see
+ *   shared/TRACE_FORMAT.md), drawn from a small working set so that a
+ *   meaningful fraction of loads alias an older in-flight store -- which
+ *   is what the ROB simulator's load/store queue has to disambiguate.
  */
 
 #include <stdio.h>
@@ -34,6 +38,8 @@
 #define NUM_REGS 32
 #define DEP_WINDOW 4      /* how many recent dst regs we remember */
 #define BRANCH_RATE 12    /* percent chance a given instruction is a branch */
+#define MEM_ADDRS 64      /* size of the data working set loads/stores touch */
+#define ALIAS_PERCENT 30  /* percent chance a load reuses a recent store's address */
 
 typedef struct {
     int reg;
@@ -63,6 +69,33 @@ static int pick_recent_dst(void) {
 
 static int rand_reg(void) {
     return rand() % NUM_REGS;
+}
+
+/* Addresses come from their own RNG stream so that adding them leaves the
+ * existing register/op-class/branch sequence byte-identical. */
+static unsigned int addr_rng;
+
+static int addr_rand(int mod) {
+    addr_rng = addr_rng * 1664525u + 1013904223u;
+    return (int)((addr_rng >> 16) % (unsigned int)mod);
+}
+
+static int recent_store_addr[DEP_WINDOW];
+static int recent_store_n = 0, recent_store_head = 0;
+
+static void record_store_addr(int addr) {
+    recent_store_addr[recent_store_head] = addr;
+    recent_store_head = (recent_store_head + 1) % DEP_WINDOW;
+    if (recent_store_n < DEP_WINDOW) recent_store_n++;
+}
+
+/* Reuses a recently stored address ALIAS_PERCENT of the time, otherwise hits
+ * an unrelated address. Stores use it too, so two in-flight stores can target
+ * the same address and a load has to forward from the younger one. */
+static int pick_aliasing_addr(void) {
+    if (recent_store_n > 0 && addr_rand(100) < ALIAS_PERCENT)
+        return recent_store_addr[addr_rand(recent_store_n)];
+    return addr_rand(MEM_ADDRS);
 }
 
 /* Weighted pick of a non-branch op class. Weights roughly:
@@ -99,6 +132,7 @@ int main(int argc, char **argv) {
     }
 
     srand(seed);
+    addr_rng = seed * 2654435761u + 1u;
 
     FILE *f = fopen(outfile, "w");
     if (!f) {
@@ -125,7 +159,7 @@ int main(int argc, char **argv) {
         op_class_t cls = pick_op_class();
         int use_dep = (rand() % 100) < dep_percent;
 
-        int dst = -1, src1 = -1, src2 = -1;
+        int dst = -1, src1 = -1, src2 = -1, addr = -1;
 
         switch (cls) {
             case OP_ALU:
@@ -139,18 +173,21 @@ int main(int argc, char **argv) {
             case OP_LOAD:
                 dst  = rand_reg();
                 src1 = use_dep ? pick_recent_dst() : rand_reg();
+                addr = pick_aliasing_addr();
                 record_dst(dst);
                 break;
             case OP_STORE:
                 src1 = use_dep ? pick_recent_dst() : rand_reg();  /* base */
                 src2 = use_dep ? pick_recent_dst() : rand_reg();  /* data */
+                addr = pick_aliasing_addr();
+                record_store_addr(addr);
                 break;
             default:
                 break;
         }
 
-        fprintf(f, "%d %s %d %d %d -1\n",
-                pc, op_class_name(cls), dst, src1, src2);
+        fprintf(f, "%d %s %d %d %d %d\n",
+                pc, op_class_name(cls), dst, src1, src2, addr);
     }
 
     fclose(f);

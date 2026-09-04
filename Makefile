@@ -120,12 +120,15 @@ check: build-bp build-tomasulo build-rob gen
 	diff -u $(TOMASULO)/tomasulo_demo.expected /tmp/tomasulo_demo.actual && echo "OK: demo output matches golden file"
 	@echo "--- rob demo regression (no branches: must match tomasulo's Issue/ExecSt/ExecCp/WriteB + IPC) ---"
 	$(SIM_ROB) $(TOMASULO)/tomasulo_demo.txt
-	@echo "--- rob speculation check (asserts committed stream == in-order ground truth) ---"
-	@for cfg in "1 1 1 4" "1 1 1 16" "2 2 2 32" "4 4 4 64"; do \
+	@echo "--- lsq demo (forwards from the younger of two in-flight stores; load waits on an unknown store address) ---"
+	$(SIM_ROB) $(ROB)/lsq_demo.txt 1 1 1 16 1
+	@$(SIM_ROB) $(ROB)/lsq_demo.txt 1 1 1 16 0 > /dev/null && echo "OK: lsq demo also correct with disambiguation off"
+	@echo "--- rob speculation + memory-ordering check (asserts committed stream == in-order ground truth, and every load's value == architectural memory at commit) ---"
+	@for cfg in "1 1 1 4 0" "1 1 1 4 1" "1 1 1 16 1" "2 2 2 32 0" "4 4 4 64 0" "4 4 4 64 1"; do \
 		echo "  config $$cfg"; \
 		$(SIM_ROB) $(TRACES)/trace_dep50.txt $$cfg > /dev/null || exit 1; \
 	done
-	@echo "OK: rob commits the non-speculative stream under every config"
+	@echo "OK: rob commits the non-speculative stream, with correct load values, under every config"
 
 clean:
 	rm -f $(GEN) $(SIM) $(GEN_CALLS) $(GEN_LOOPS) $(GEN_CORRELATED) $(SIM_BP) $(TEST_PREDICTORS) $(SIM_TOMASULO) $(SIM_ROB)
