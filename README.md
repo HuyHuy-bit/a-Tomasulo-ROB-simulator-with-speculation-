@@ -1,10 +1,11 @@
 # A Tomasulo + ROB Simulator with Speculation
 
-A cycle-accurate simulator project exploring out-of-order execution:
-starting from an in-order scalar baseline, adding branch prediction,
-then building up Tomasulo's algorithm with register renaming, and
-finally a reorder buffer with full speculative execution driven by a
-tournament branch predictor.
+A cycle-accurate timing model of out-of-order execution, built up in
+four stages: an in-order scalar baseline, branch prediction, Tomasulo's
+algorithm with register renaming, and a reorder buffer with full
+speculative execution driven by a tournament branch predictor. It models
+timing and dependencies, not architectural values — it is a timing
+model, not an emulator.
 
 Reference: Hennessy & Patterson, *Computer Architecture: A Quantitative
 Approach*, Chapter 3.
@@ -24,7 +25,8 @@ src/tomasulo/        Tomasulo's algorithm: reservation stations,
 src/rob_spec/        Reorder buffer + speculative execution, built on
                      top of tomasulo/, integrating the tournament
                      predictor from branch_predict/. DONE.
-traces/              Generated synthetic instruction traces.
+traces/              Generated synthetic traces with controlled
+                     dependency density.
 docs/                Design notes and write-ups.
 ```
 
@@ -49,17 +51,34 @@ docs/                Design notes and write-ups.
     version of this benchmark had exactly that bug: gshare measured
     ~77% mispredicts, worse than always-predicting-not-taken, purely
     from never training — not from any real weakness in gshare itself.)
+    Measured over 38,550 dynamic branches: 4.86% global, 11.53% local,
+    4.03% tournament. Global wins here too — see the correction below.
   - *correlated* (`gen_trace_correlated.c`, new) — the actual textbook
     case for a global predictor: groups of independent leader branches
     followed by a follower branch whose outcome is a pure function of
     the *preceding branches'* actual outcomes (`if (a) …; if (b) …;
     if (a && b) …`). A follower's own history is near-random, so local
     cannot learn it; gshare's global history register has exactly the
-    leaders' outcomes sitting in its low bits, so it can. Measured:
-    global ~13% mispredicts vs. local's ~38%. The loop-periodic
-    benchmark above cannot show this — each of its branches depends only
-    on its own visit count, with zero cross-branch correlation, so local
-    is structurally favored there and global has nothing to win on.
+    leaders' outcomes sitting in its low bits, so it can. Measured over
+    24,030 dynamic branches: 12.67% global vs. 37.54% local — a 3.0x
+    gap, and the largest local/global separation in the project.
+
+    *Correction (an earlier version of this README got this wrong).*
+    That earlier text claimed the loop-periodic benchmark structurally
+    favors local and that global "has nothing to win" there. It is
+    contradicted by the measurement: on loop-periodic, global mispredicts
+    4.86% vs. local's 11.53% — global wins that benchmark too. The reason
+    is that a loop body in `gen_trace_loops.c` contains no branches, so
+    the low bits of the global history register hold that same branch's
+    own recent outcomes: global history *subsumes* local history there,
+    and gshare indexes 4096 entries by GHR XOR PC while local indexes
+    1024 entries by history alone (the Alpha 21264 PAg arrangement). This
+    is not table aliasing — PC-indexing local's pattern table makes it
+    worse, 16.87% vs. 11.53%, not better. So the loop benchmark does not
+    isolate a local-only advantage; the only stream in this project where
+    local genuinely wins is the synthetic per-PC pattern asserted by
+    `test_predictors`, which is why that check exists as a unit test on
+    the predictors rather than as a claim about a trace.
   - *call/return* (`gen_trace_calls.c`) — RAS benchmark. RAS achieves
     ~0% misprediction vs. a naive BTB-only predictor's ~98%, since a
     single `RETURN` instruction is reached from many call sites with
@@ -73,7 +92,10 @@ docs/                Design notes and write-ups.
   `make check` runs `test_predictors` — a small assert-based regression
   guard that feeds each predictor a synthetic per-PC-repeating stream and
   a synthetic globally-correlated stream directly, and fails if local/
-  global ever swap which one wins on either.
+  global ever swap which one wins on either. These are synthetic streams
+  fed straight to the predictors, not traces: the per-PC stream is the
+  one case where local wins, and it is deliberately contrived to be that
+  case.
 
 - **Tomasulo (renaming only, no ROB)** — built, validated. Reservation
   stations grouped by functional unit (ALU/MUL-DIV/LOAD/STORE/BRANCH),
@@ -113,7 +135,7 @@ docs/                Design notes and write-ups.
   5000-instruction benchmark traces at all.
 
   `make compare` runs `sim_inorder` and `sim_tomasulo` side by side over
-  the dependency-density traces. At default 1-wide config, Tomasulo
+  the synthetic traces with controlled dependency density. At default 1-wide config, Tomasulo
   beats in-order at every density (e.g. dep10: IPC 0.79 vs 0.57; dep90:
   IPC 0.69 vs 0.51 -- the gap narrows as RAW density rises, since
   there's less independent work for Tomasulo to reorder around). Widening
