@@ -35,7 +35,7 @@ src/rob_spec/        Reorder buffer + speculative execution + load/store
                      from branch_predict/. DONE.
 traces/              Generated synthetic traces with controlled
                      dependency density.
-docs/                Design notes, write-ups, and ipc.png.
+docs/                Design notes, ipc.png, and three-bugs.md.
 tools/               plot_ipc.py, which regenerates ipc.png by running
                      the simulators.
 ```
@@ -173,13 +173,16 @@ tools/               plot_ipc.py, which regenerates ipc.png by running
   from `shared/branch_resolve.h`, and every committed instruction must
   match it. Any checkpoint, squash, or rename bug diverges immediately
   rather than silently producing a plausible-but-wrong IPC. `make check`
-  runs this across four configurations (`1 1 1 4` through `4 4 4 64`),
+  runs this across six configurations (`1 1 1 4 0` through `4 4 4 64 1`),
   which is what caught the three real bugs found while building it:
   restoring a checkpoint could resurrect a tag that had already
   committed and freed its ROB slot; a consumer issued between a
   producer's writeback and its commit would wait forever for a CDB
   broadcast that had already happened; and squashes had to rebuild the
-  ROB before recomputing the register map, not after.
+  ROB before recomputing the register map, not after. All three produced
+  plausible IPC numbers rather than crashes, and two of them made the
+  simulator look faster — written up in
+  [docs/three-bugs.md](docs/three-bugs.md).
 
   `make compare` now reports all three engines. In-order → Tomasulo →
   ROB is monotonic at every dependency density (dep10: 0.57 → 0.79 →
